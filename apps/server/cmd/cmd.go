@@ -8,10 +8,11 @@ import (
 )
 
 const (
-	serve    Command = "serve"
-	checks   Command = "checks"
-	receipts Command = "receipts"
-	help     Command = "help"
+	serve            Command = "serve"
+	checks           Command = "checks"
+	receipts         Command = "receipts"
+	previousReceipts Command = "download-previous-receipts"
+	help             Command = "help"
 )
 
 var (
@@ -19,6 +20,7 @@ var (
 		serve,
 		checks,
 		receipts,
+		previousReceipts,
 		help,
 	}
 
@@ -39,6 +41,8 @@ func (c Command) Usage() string {
 		desc = "Checks that you have the configured parameters"
 	case receipts:
 		desc = "Manage receipts: 'receipts list', 'receipts view <key>', 'receipts mark:as-paid <key>', 'receipts mark:as-unpaid <key>'"
+	case previousReceipts:
+		desc = "Download every past receipt from each provider: 'download-previous-receipts [PROVIDER...] [--since MM/YYYY]'"
 	case help:
 		desc = "Print this help dialog"
 	}
@@ -91,6 +95,8 @@ func Run(c *container.Container) {
 		Checks(c)
 	case receipts:
 		Receipts(c)
+	case previousReceipts:
+		DownloadPreviousReceipts(c)
 	default:
 		fmt.Fprintf(os.Stderr, "Error: unknown command \"%s\"\n\n", command)
 		usage()

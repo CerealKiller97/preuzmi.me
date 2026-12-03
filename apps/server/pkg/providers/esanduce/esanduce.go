@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -37,6 +38,18 @@ const (
 	statusDugaPaid = "плаћен"
 
 	fileName = "esanduce"
+
+	// receiptsPageSize is how many bills one page of the bills grid holds — the
+	// portal shows a year (12 bills) per page.
+	receiptsPageSize = 12
+
+	// maxBackfillPages caps a backfill's paging (50 years of monthly bills), so a
+	// server that never returns a short page cannot loop forever.
+	maxBackfillPages = 50
+
+	// backfillDelay spaces out requests during a backfill so a long history does
+	// not hammer the portal.
+	backfillDelay = 500 * time.Millisecond
 )
 
 type (
@@ -132,7 +145,10 @@ type (
 	}
 )
 
-var _ provider.Interface = &Service{}
+var (
+	_ provider.Interface  = &Service{}
+	_ provider.Backfiller = &Service{}
+)
 
 func New(config config.Credentials, account string, logger zerolog.Logger, storage storage.Interface, receiptsStore *receipts.Repository) *Service {
 	return &Service{
@@ -161,7 +177,7 @@ func (s Service) DownloadReceipt() error {
 
 	s.logger.Info().Int("ident", ident).Msg("Resolved esanduce ident")
 
-	bills, err := s.getReceipts(accessToken, ident)
+	bills, _, err := s.getReceipts(accessToken, ident, 0, receiptsPageSize)
 	if err != nil {
 		s.logger.Err(err).Msg("Error while fetching esanduce receipts")
 		return err
@@ -181,11 +197,136 @@ func (s Service) DownloadReceipt() error {
 		return err
 	}
 
-	// Record price and paid status. Best-effort: the PDF is already saved, so a
-	// database hiccup must not fail the download.
-	if s.receipts != nil {
-		ctx := context.Background()
+	s.recordBill(bill, pdf)
 
+	return nil
+}
+
+// DownloadAll downloads every bill Infostan still lists for the account, paging
+// through the bills grid a year at a time. Periods already on record are not
+// downloaded again, but their paid status and due date are refreshed.
+func (s Service) DownloadAll(since time.Time) (provider.BackfillReport, error) {
+	var report provider.BackfillReport
+
+	accessToken, err := s.login()
+	if err != nil {
+		return report, err
+	}
+
+	ident, err := s.getIdent(accessToken)
+	if err != nil {
+		s.logger.Err(err).Msg("Error while fetching esanduce ident")
+		return report, err
+	}
+
+	bills, err := fetchPages(func(skip, take int) ([]Bill, int, error) {
+		if skip > 0 {
+			time.Sleep(backfillDelay)
+		}
+		return s.getReceipts(accessToken, ident, skip, take)
+	})
+	if err != nil {
+		s.logger.Err(err).Msg("Error while fetching esanduce bill history")
+		return report, err
+	}
+
+	s.logger.Info().Int("ident", ident).Int("receiptsCount", len(bills)).Msg("Fetched esanduce bill history")
+
+	downloaded := 0
+	for _, bill := range backfillBills(bills, since) {
+		period := periodFromGGMM(bill.Ggmm)
+
+		if s.receipts != nil && s.receipts.HasDownloaded(context.Background(), fileName, s.account, period) {
+			report.Skipped = append(report.Skipped, period)
+			// No fresh PDF, so the stored (QR-derived) price is left alone.
+			s.recordBill(bill, nil)
+			continue
+		}
+
+		if downloaded > 0 {
+			time.Sleep(backfillDelay)
+		}
+		downloaded++
+
+		pdf, err := s.downloadReceipt(accessToken, ident, bill.Ggmm, period)
+		if err != nil {
+			s.logger.Err(err).Int("ggmm", bill.Ggmm).Msg("Error downloading esanduce receipt")
+			report.Failed = append(report.Failed, period)
+			continue
+		}
+
+		report.Downloaded = append(report.Downloaded, period)
+		s.recordBill(bill, pdf)
+	}
+
+	return report, nil
+}
+
+// fetchPages walks the bills grid with skip/take, a page of receiptsPageSize at
+// a time, until a short page comes back or totalCount rows are in.
+func fetchPages(fetch func(skip, take int) ([]Bill, int, error)) ([]Bill, error) {
+	var all []Bill
+	for page := range maxBackfillPages {
+		rows, total, err := fetch(page*receiptsPageSize, receiptsPageSize)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, rows...)
+
+		if len(rows) < receiptsPageSize || len(all) >= total {
+			break
+		}
+	}
+
+	return all, nil
+}
+
+// backfillBills keeps one bill per period — the first seen, which is the newest
+// since the grid is sorted by ggmm descending — and drops any before since's
+// month (a zero since keeps everything). A bill whose ggmm is not a real month
+// is dropped: its period would fall back to last month and overwrite the
+// current receipt.
+func backfillBills(bills []Bill, since time.Time) []Bill {
+	minMonth := 0
+	if !since.IsZero() {
+		minMonth = since.Year()*12 + int(since.Month())
+	}
+
+	seen := make(map[int]bool, len(bills))
+	out := make([]Bill, 0, len(bills))
+	for _, bill := range bills {
+		month := bill.Ggmm % 100
+		year := 2000 + bill.Ggmm/100
+		if bill.Ggmm <= 0 || month < 1 || month > 12 {
+			continue
+		}
+		if year*12+month < minMonth {
+			continue
+		}
+		if seen[bill.Ggmm] {
+			continue
+		}
+		seen[bill.Ggmm] = true
+
+		out = append(out, bill)
+	}
+
+	return out
+}
+
+// recordBill stores a bill's price, paid status and due date. pdf is the bill
+// just downloaded, or nil when the PDF was not fetched this run — then the price
+// is left alone, since the stored one came from the PDF's QR. Best-effort: the
+// PDF is already saved, so a database hiccup must not fail the download.
+func (s Service) recordBill(bill Bill, pdf []byte) {
+	if s.receipts == nil {
+		return
+	}
+
+	ctx := context.Background()
+	period := periodFromGGMM(bill.Ggmm)
+
+	if pdf != nil {
 		// The IPS QR carries the exact amount a banking app charges, so it is the
 		// source of truth for the price. Fall back to the API's "zaduzenje" only
 		// when the bill has no readable QR (it can run higher — e.g. a payment fee
@@ -197,24 +338,24 @@ func (s Service) DownloadReceipt() error {
 		if err := s.receipts.SetPrice(ctx, fileName, s.account, period, price); err != nil {
 			s.logger.Err(err).Str("period", period).Msg("Failed to record esanduce receipt price")
 		}
-		if err := s.receipts.SetStatus(ctx, fileName, s.account, period, billStatus(bill)); err != nil {
-			s.logger.Err(err).Str("period", period).Msg("Failed to record esanduce receipt status")
-		}
-		if due, ok := parseDueDate(bill.DatumValute); ok {
-			if err := s.receipts.SetDueAt(ctx, fileName, s.account, period, due.Unix()); err != nil {
-				s.logger.Err(err).Str("period", period).Msg("Failed to record esanduce receipt due date")
-			}
-		}
 	}
 
-	return nil
+	if err := s.receipts.SetStatus(ctx, fileName, s.account, period, billStatus(bill)); err != nil {
+		s.logger.Err(err).Str("period", period).Msg("Failed to record esanduce receipt status")
+	}
+	if due, ok := parseDueDate(bill.DatumValute); ok {
+		if err := s.receipts.SetDueAt(ctx, fileName, s.account, period, due.Unix()); err != nil {
+			s.logger.Err(err).Str("period", period).Msg("Failed to record esanduce receipt due date")
+		}
+	}
 }
 
-// getReceipts fetches the ident's bills, newest first (sorted by ggmm desc).
-func (s Service) getReceipts(token string, ident int) ([]Bill, error) {
+// getReceipts fetches one page of the ident's bills, newest first (sorted by
+// ggmm desc), plus the grid's totalCount.
+func (s Service) getReceipts(token string, ident, skip, take int) ([]Bill, int, error) {
 	q := url.Values{}
-	q.Set("skip", "0")
-	q.Set("take", "10")
+	q.Set("skip", strconv.Itoa(skip))
+	q.Set("take", strconv.Itoa(take))
 	q.Set("sort", `[{"selector":"ggmm","desc":true}]`)
 	q.Set("filter", "")
 
@@ -222,33 +363,33 @@ func (s Service) getReceipts(token string, ident int) ([]Bill, error) {
 
 	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	req.Header.Set("Authorization", "Bearer "+token)
 
 	resp, err := s.http.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	defer resp.Body.Close() //nolint:errcheck // best-effort body drain
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("esanduce receipts failed: %s", resp.Status)
+		return nil, 0, fmt.Errorf("esanduce receipts failed: %s", resp.Status)
 	}
 
 	var res GetReceiptResponse
 	if err := json.Unmarshal(body, &res); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
-	return res.Data, nil
+	return res.Data, res.TotalCount, nil
 }
 
 // downloadReceipt fetches the PDF for the given ident/ggmm, persists it under

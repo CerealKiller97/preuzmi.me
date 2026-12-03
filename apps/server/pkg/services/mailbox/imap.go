@@ -50,6 +50,11 @@ func NewIMAP(cfg Config, username, password string) (*IMAPReader, error) {
 	}, nil
 }
 
+// Folder returns the folder (or Gmail label) this reader searches.
+func (r *IMAPReader) Folder() string {
+	return r.mailbox
+}
+
 // Search connects, runs a server-side SEARCH for the criteria, fetches the
 // matching messages (newest first) and returns them with attachments decoded.
 func (r *IMAPReader) Search(ctx context.Context, c Criteria) ([]Message, error) {
@@ -84,7 +89,7 @@ func (r *IMAPReader) Search(ctx context.Context, c Criteria) ([]Message, error) 
 
 	// Search returns sequence numbers ascending; the highest ones are the most
 	// recent messages, so keep the tail and fetch newest first.
-	if len(seqNums) > maxFetch {
+	if !c.All && len(seqNums) > maxFetch {
 		seqNums = seqNums[len(seqNums)-maxFetch:]
 	}
 

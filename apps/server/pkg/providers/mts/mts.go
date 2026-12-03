@@ -30,7 +30,10 @@ const (
 	fileName = "mts"
 )
 
-var _ provider.Interface = &Service{}
+var (
+	_ provider.Interface  = &Service{}
+	_ provider.Backfiller = &Service{}
+)
 
 type (
 	loginRequest struct {
@@ -117,19 +120,27 @@ func (s *Service) DownloadReceipt() error {
 		return err
 	}
 
-	// Record the receipt's price and paid status. Best-effort: the PDF is already
-	// saved, so a database hiccup must not fail the download.
-	if s.receipts != nil {
-		ctx := context.Background()
-		if err := s.receipts.SetPrice(ctx, fileName, s.account, period, billPrice(bill)); err != nil {
-			s.logger.Err(err).Str("period", period).Msg("Failed to record MTS receipt price")
-		}
-		if err := s.receipts.SetStatus(ctx, fileName, s.account, period, billStatus(bill)); err != nil {
-			s.logger.Err(err).Str("period", period).Msg("Failed to record MTS receipt status")
-		}
-	}
+	s.recordBill(bill)
 
 	return nil
+}
+
+// recordBill stores a bill's price and paid status. Best-effort: the PDF is
+// already saved, so a database hiccup must not fail the download.
+func (s *Service) recordBill(bill dto.Bill) {
+	if s.receipts == nil {
+		return
+	}
+
+	ctx := context.Background()
+	period := billPeriod(bill)
+
+	if err := s.receipts.SetPrice(ctx, fileName, s.account, period, billPrice(bill)); err != nil {
+		s.logger.Err(err).Str("period", period).Msg("Failed to record MTS receipt price")
+	}
+	if err := s.receipts.SetStatus(ctx, fileName, s.account, period, billStatus(bill)); err != nil {
+		s.logger.Err(err).Str("period", period).Msg("Failed to record MTS receipt status")
+	}
 }
 
 // billStatus maps the MTS paid state onto the label stored in the receipts

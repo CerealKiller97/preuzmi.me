@@ -34,6 +34,19 @@ const (
 	// financial-documents and payments grids.
 	receiptsPageSize = 12
 
+	// backfillPageSize is the first take a backfill asks for: the size the
+	// portal's "load more" grows the grid to. When totalCount says there is
+	// more, the next request asks for everything at once (see fetchAll).
+	backfillPageSize = 48
+
+	// maxFetchRounds caps how many times fetchAll re-asks with a larger take, so
+	// a server that keeps reporting a bigger totalCount cannot loop forever.
+	maxFetchRounds = 4
+
+	// backfillDelay spaces out PDF downloads during a backfill so a history of
+	// dozens of bills does not hammer the portal.
+	backfillDelay = 500 * time.Millisecond
+
 	// epsDateLayout is the timestamp format EPS uses for issueDate/paymentDate.
 	epsDateLayout = "2006-01-02T15:04:05"
 
@@ -43,7 +56,10 @@ const (
 	fileName = "eps"
 )
 
-var _ provider.Interface = &Service{}
+var (
+	_ provider.Interface  = &Service{}
+	_ provider.Backfiller = &Service{}
+)
 
 type (
 	Service struct {
@@ -132,7 +148,8 @@ type (
 
 	// paymentsSearchResponse is the DevExtreme grid envelope for payments.
 	paymentsSearchResponse struct {
-		Data []payment `json:"data"`
+		Data       []payment `json:"data"`
+		TotalCount int       `json:"totalCount"`
 	}
 )
 
@@ -174,7 +191,7 @@ func (s *Service) DownloadReceipt() error {
 		Str("contractId", strings.Trim(string(contractID), `"`)).
 		Msg("Resolved EPS commercial contract")
 
-	documents, err := s.getReceipts(token, contractID)
+	documents, _, err := s.getReceipts(token, contractID, receiptsPageSize)
 	if err != nil {
 		s.logger.Err(err).Msg("Error while fetching receipts")
 		return err
@@ -188,7 +205,150 @@ func (s *Service) DownloadReceipt() error {
 
 	// Documents come back newest-first, so the first one is the latest receipt.
 	latest := documents[0]
-	receiptID := strings.Trim(string(latest.ID), `"`)
+
+	if err := s.downloadBill(token, latest); err != nil {
+		return err
+	}
+
+	// EPS has no status field, so paid state is derived from the payments grid.
+	// Only touch the stored status when the payments fetch actually succeeds.
+	payments, _, err := s.getPayments(token, contractID, receiptsPageSize)
+	if err != nil {
+		s.logger.Err(err).Msg("Error fetching EPS payments; leaving status unchanged")
+		payments = nil
+	}
+	s.recordBill(latest, payments, err == nil)
+
+	return nil
+}
+
+// DownloadAll downloads every bill the EPS portal still lists for the account,
+// newest first, filing each under its own period. Periods already on record are
+// not downloaded again, but their price and paid status are refreshed. When EPS
+// lists more than one document for the same month, the newest one wins — the
+// same one DownloadReceipt would have picked.
+func (s *Service) DownloadAll(since time.Time) (provider.BackfillReport, error) {
+	var report provider.BackfillReport
+
+	token, err := s.authenticate()
+	if err != nil {
+		s.logger.Err(err).Msg("Error while authenticating")
+		return report, err
+	}
+
+	contractID, err := s.getContractID(token)
+	if err != nil {
+		s.logger.Err(err).Msg("Error while fetching commercial contract")
+		return report, err
+	}
+
+	documents, err := fetchAll(func(take int) ([]financialDocument, int, error) {
+		return s.getReceipts(token, contractID, take)
+	})
+	if err != nil {
+		s.logger.Err(err).Msg("Error while fetching receipt history")
+		return report, err
+	}
+
+	s.logger.Info().Int("receiptsCount", len(documents)).Msg("Fetched EPS receipt history")
+
+	// The whole payment history is needed to tell which old bills were settled.
+	payments, err := fetchAll(func(take int) ([]payment, int, error) {
+		return s.getPayments(token, contractID, take)
+	})
+	paymentsOK := err == nil
+	if !paymentsOK {
+		s.logger.Err(err).Msg("Error fetching EPS payment history; leaving statuses unchanged")
+	}
+
+	downloaded := 0
+	for _, doc := range backfillBills(documents, since) {
+		period := billPeriod(doc)
+
+		if s.receipts != nil && s.receipts.HasDownloaded(context.Background(), fileName, s.account, period) {
+			report.Skipped = append(report.Skipped, period)
+		} else {
+			if downloaded > 0 {
+				time.Sleep(backfillDelay)
+			}
+			downloaded++
+
+			if err := s.downloadBill(token, doc); err != nil {
+				report.Failed = append(report.Failed, period)
+				continue
+			}
+			report.Downloaded = append(report.Downloaded, period)
+		}
+
+		s.recordBill(doc, payments, paymentsOK)
+	}
+
+	return report, nil
+}
+
+// backfillBills keeps one document per period — the first seen, which is the
+// newest since EPS returns them newest-first — and drops any whose period is
+// before since's month (a zero since keeps everything). Documents without a
+// month/year are dropped: their period would be a guess, and filing an old
+// bill under last month would overwrite the current receipt.
+func backfillBills(documents []financialDocument, since time.Time) []financialDocument {
+	minMonth := 0
+	if !since.IsZero() {
+		minMonth = since.Year()*12 + int(since.Month())
+	}
+
+	seen := make(map[string]bool, len(documents))
+	out := make([]financialDocument, 0, len(documents))
+	for _, doc := range documents {
+		if doc.Month < 1 || doc.Month > 12 || doc.Year <= 0 {
+			continue
+		}
+		if doc.Year*12+doc.Month < minMonth {
+			continue
+		}
+
+		period := billPeriod(doc)
+		if seen[period] {
+			continue
+		}
+		seen[period] = true
+
+		out = append(out, doc)
+	}
+
+	return out
+}
+
+// fetchAll loads a whole EPS grid. The grid has no offset parameter — the
+// portal's "load more" just asks again with a bigger take — so this asks for
+// backfillPageSize first and, while totalCount reports more rows than came
+// back, asks again with take set to totalCount.
+func fetchAll[T any](fetch func(take int) ([]T, int, error)) ([]T, error) {
+	take := backfillPageSize
+
+	var rows []T
+	for range maxFetchRounds {
+		got, total, err := fetch(take)
+		if err != nil {
+			return nil, err
+		}
+		rows = got
+
+		// Done once everything is in, or the server returned fewer rows than
+		// asked for (there is nothing more to get, whatever totalCount says).
+		if len(rows) >= total || len(rows) < take {
+			return rows, nil
+		}
+
+		take = total
+	}
+
+	return rows, nil
+}
+
+// downloadBill saves one financial document's PDF under its period.
+func (s *Service) downloadBill(token string, doc financialDocument) error {
+	receiptID := strings.Trim(string(doc.ID), `"`)
 	if receiptID == "" {
 		return fmt.Errorf("eps financial document has empty id")
 	}
@@ -196,40 +356,43 @@ func (s *Service) DownloadReceipt() error {
 	// File under the bill's own month/year so the folder is stable across
 	// re-downloads. That stability is what lets a receipt marked paid today be
 	// verified on a later run: both writes key off the same (provider, period).
-	period := billPeriod(latest)
+	period := billPeriod(doc)
 
 	if err := s.downloadReceipt(token, receiptID, period); err != nil {
-		s.logger.Err(err).Str("receiptId", receiptID).Msg("Error downloading receipt")
+		s.logger.Err(err).Str("receiptId", receiptID).Str("period", period).Msg("Error downloading receipt")
 		return err
 	}
 
-	// Record the receipt's price and paid status. Best-effort: the PDF is already
-	// saved, so a database hiccup must not fail the download.
-	if s.receipts != nil {
-		ctx := context.Background()
+	return nil
+}
 
-		if err := s.receipts.SetPrice(ctx, fileName, s.account, period, latest.Amount); err != nil {
-			s.logger.Err(err).Str("period", period).Msg("Failed to record EPS receipt price")
-		}
-
-		// EPS has no status field, so derive paid state from the payments grid:
-		// a bill is paid once a matching payment exists. Only touch the stored
-		// status when the payments fetch actually succeeds.
-		payments, err := s.getPayments(token, contractID)
-		if err != nil {
-			s.logger.Err(err).Msg("Error fetching EPS payments; leaving status unchanged")
-		} else {
-			status := receipts.StatusUnpaid
-			if billSettled(latest, payments) {
-				status = receipts.StatusPaid
-			}
-			if err := s.receipts.SetStatus(ctx, fileName, s.account, period, status); err != nil {
-				s.logger.Err(err).Str("period", period).Msg("Failed to record EPS receipt status")
-			}
-		}
+// recordBill stores a bill's price and, when the payments fetch succeeded,
+// its paid status. Best-effort: the PDF is already saved, so a database hiccup
+// must not fail the download.
+func (s *Service) recordBill(doc financialDocument, payments []payment, paymentsOK bool) {
+	if s.receipts == nil {
+		return
 	}
 
-	return nil
+	ctx := context.Background()
+	period := billPeriod(doc)
+
+	if err := s.receipts.SetPrice(ctx, fileName, s.account, period, doc.Amount); err != nil {
+		s.logger.Err(err).Str("period", period).Msg("Failed to record EPS receipt price")
+	}
+
+	if !paymentsOK {
+		return
+	}
+
+	// A bill is paid once a matching payment exists after its issue date.
+	status := receipts.StatusUnpaid
+	if billSettled(doc, payments) {
+		status = receipts.StatusPaid
+	}
+	if err := s.receipts.SetStatus(ctx, fileName, s.account, period, status); err != nil {
+		s.logger.Err(err).Str("period", period).Msg("Failed to record EPS receipt status")
+	}
 }
 
 // billPeriod returns the "MM-YYYY" folder for a bill, preferring the bill's own
@@ -355,10 +518,11 @@ func (s *Service) getContractID(token string) (json.RawMessage, error) {
 }
 
 // getReceipts searches the financial-documents grid for the given commercial
-// contract and returns the document entries, newest first.
-func (s *Service) getReceipts(token string, contractID json.RawMessage) ([]financialDocument, error) {
+// contract and returns up to take document entries, newest first, plus the
+// grid's totalCount.
+func (s *Service) getReceipts(token string, contractID json.RawMessage, take int) ([]financialDocument, int, error) {
 	payload := financialDocumentsSearchRequest{
-		Take:                 receiptsPageSize,
+		Take:                 take,
 		SortColumnName:       "issueDate",
 		SortColumnDirection:  "DESC",
 		CommercialContractID: contractID,
@@ -366,12 +530,12 @@ func (s *Service) getReceipts(token string, contractID json.RawMessage) ([]finan
 
 	data, err := json.Marshal(payload)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	req, err := http.NewRequest(http.MethodPost, financialDocumentsURL, bytes.NewReader(data))
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	req.Header.Set("Content-Type", "application/json")
@@ -380,33 +544,33 @@ func (s *Service) getReceipts(token string, contractID json.RawMessage) ([]finan
 	resp, err := s.http.Do(req)
 	if err != nil {
 		s.logger.Err(err).Msg("Error making financial-documents request")
-		return nil, err
+		return nil, 0, err
 	}
 
 	defer resp.Body.Close() //nolint:errcheck // best-effort body drain
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("eps financial-documents failed: %s", resp.Status)
+		return nil, 0, fmt.Errorf("eps financial-documents failed: %s", resp.Status)
 	}
 
 	var res financialDocumentsSearchResponse
 	if err := json.Unmarshal(body, &res); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
-	return res.Data, nil
+	return res.Data, res.TotalCount, nil
 }
 
 // getPayments searches the payments grid for the given commercial contract and
-// returns the payment entries, newest first.
-func (s *Service) getPayments(token string, contractID json.RawMessage) ([]payment, error) {
+// returns up to take payment entries, newest first, plus the grid's totalCount.
+func (s *Service) getPayments(token string, contractID json.RawMessage, take int) ([]payment, int, error) {
 	payload := paymentsSearchRequest{
-		Take:                 receiptsPageSize,
+		Take:                 take,
 		SortColumnName:       "paymentDate",
 		SortColumnDirection:  "DESC",
 		CommercialContractID: contractID,
@@ -414,12 +578,12 @@ func (s *Service) getPayments(token string, contractID json.RawMessage) ([]payme
 
 	data, err := json.Marshal(payload)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	req, err := http.NewRequest(http.MethodPost, paymentsURL, bytes.NewReader(data))
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	req.Header.Set("Content-Type", "application/json")
@@ -428,26 +592,26 @@ func (s *Service) getPayments(token string, contractID json.RawMessage) ([]payme
 	resp, err := s.http.Do(req)
 	if err != nil {
 		s.logger.Err(err).Msg("Error making payments request")
-		return nil, err
+		return nil, 0, err
 	}
 
 	defer resp.Body.Close() //nolint:errcheck // best-effort body drain
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("eps payments failed: %s", resp.Status)
+		return nil, 0, fmt.Errorf("eps payments failed: %s", resp.Status)
 	}
 
 	var res paymentsSearchResponse
 	if err := json.Unmarshal(body, &res); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
-	return res.Data, nil
+	return res.Data, res.TotalCount, nil
 }
 
 // authenticate exchanges the configured username/password for an EPS access

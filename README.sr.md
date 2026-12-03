@@ -306,6 +306,19 @@ preuzmi.me receipts mark:as-unpaid <key>  Ukloni oznaku plaćeno
 
 `list` prikazuje **STATUS** (kako ga provajder prijavljuje) i dva vremena: **VERIFIKOVANO** — kada je provajder potvrdio uplatu — i **PLAĆENO** — kada si ti označio račun kao plaćen.
 
+### `download-previous-receipts`
+
+Preuzima **sve** prethodne račune koje provajder još ima, ne samo poslednji — korisno kada treba obnoviti arhivu posle gubitka podataka. Bezbedno je pokrenuti više puta: periodi koji su već zabeleženi se ne preuzimaju ponovo (iznos i status plaćanja se ipak osvežavaju).
+
+```text
+preuzmi.me download-previous-receipts [PROVAJDER...] [--since MM/YYYY]
+
+preuzmi.me download-previous-receipts                          Svi podešeni provajderi, cela istorija
+preuzmi.me download-previous-receipts eps mts --since 01/2024  Samo EPS i mts, od januara 2024.
+```
+
+EPS, Infostan (esanduce), mts i A1 se čitaju iz istorije računa na portalu. Yettel i eUpravnik nemaju API, pa se njihovi računi čitaju iz `mailbox` labele naloga (npr. `Racuni/Yettel`) — svaki mejl sa računom u njoj se zavodi pod period koji piše u PDF-u. Komanda odbija da radi nad običnim `INBOX`-om, gde ne može da razlikuje račune od ostalih priloga.
+
 > **Kada se račun smatra plaćenim?** Kada ga **provajder potvrdi** — tj. kada je STATUS `plaćeno` / VERIFIKOVANO postavljeno. STATUS i VERIFIKOVANO su isti signal (VERIFIKOVANO je samo datum kada je STATUS postao `plaćeno`), pa se uvek slažu. **PLAĆENO** je tvoja sopstvena beleška da si poslao uplatu i nezavisno je od provajdera — račun može biti PLAĆENO a još ne i VERIFIKOVANO (kao `eps` gore: ti si platio, čeka se potvrda provajdera).
 
 Boje i okvir se automatski isključuju kada izlaz nije terminal; poštuje `NO_COLOR`, a `FORCE_COLOR` forsira boje pri prosleđivanju kroz pipe.

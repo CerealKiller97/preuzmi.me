@@ -10,6 +10,13 @@ Release, so keep the entries user-facing.
 
 ## [Unreleased]
 
+## [1.8.0] - 04.12.2026
+
+### ✨ Added
+
+- 🗂️ **`download-previous-receipts` — fetch your whole receipt history.** Downloads **every** past receipt each provider still has, not just the latest — handy for rebuilding the archive after losing the data folder. Limit it to some providers or a start month with `preuzmi.me download-previous-receipts [PROVIDER...] [--since MM/YYYY]` (e.g. `eps mts --since 01/2024`). It is safe to re-run: periods already on record are not downloaded again, but their amount and paid status are still refreshed. EPS, Infostan (esanduce), mts and A1 are read from the portals' bill history; Yettel and eUpravnik have no API, so their invoices are read from the account's `mailbox` label (e.g. `Racuni/Yettel`) and each is filed under the billing period its PDF names. It refuses to run against plain `INBOX`, where invoices can't be told apart from other attachments.
+- 🐳 **The Docker container backfills history on start.** On every start the container runs `download-previous-receipts` in the background while the dashboard comes up, so a fresh or restored data folder fills with past bills right away instead of month by month. Receipts already on record are skipped, so restarts stay cheap, and a failing provider is logged without stopping the container. Set `PREUZMI_DOWNLOAD_PREVIOUS_ON_START=false` to turn it off.
+
 ## [1.7.3] - 20.11.2026
 
 ### 🐛 Fixed
@@ -166,7 +173,8 @@ stats, and notifications, so no bill goes unintentionally unpaid.
 - 🐳 Multi-arch (amd64 + arm64), distroless Docker image published to GHCR.
 - 🌐 Bilingual documentation — English and Serbian.
 
-[Unreleased]: https://github.com/CerealKiller97/preuzmi.me/compare/v1.7.3...HEAD
+[Unreleased]: https://github.com/CerealKiller97/preuzmi.me/compare/v1.8.0...HEAD
+[1.8.0]: https://github.com/CerealKiller97/preuzmi.me/compare/v1.7.3...v1.8.0
 [1.7.3]: https://github.com/CerealKiller97/preuzmi.me/compare/v1.7.2...v1.7.3
 [1.7.2]: https://github.com/CerealKiller97/preuzmi.me/compare/v1.7.1...v1.7.2
 [1.7.1]: https://github.com/CerealKiller97/preuzmi.me/compare/v1.7.0...v1.7.1

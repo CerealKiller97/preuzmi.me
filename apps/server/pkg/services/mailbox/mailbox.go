@@ -133,10 +133,22 @@ type Criteria struct {
 	Since time.Time
 	// Subject matches the subject line (IMAP SUBJECT, a substring match).
 	Subject string
+	// All lifts the cap on how many matching messages are fetched (normally the
+	// newest 20). A backfill sets it to read a provider's whole folder.
+	All bool
 }
 
 // Reader reads messages from a mailbox. Implementations connect lazily inside
 // Search so a Reader is cheap to construct and safe to keep on a service.
 type Reader interface {
 	Search(ctx context.Context, c Criteria) ([]Message, error)
+}
+
+// SearchesDefaultFolder reports whether r is known to search the default INBOX
+// rather than a dedicated folder or label. Readers that do not say which folder
+// they search report false.
+func SearchesDefaultFolder(r Reader) bool {
+	f, ok := r.(interface{ Folder() string })
+
+	return ok && strings.EqualFold(strings.TrimSpace(f.Folder()), DefaultMailbox)
 }

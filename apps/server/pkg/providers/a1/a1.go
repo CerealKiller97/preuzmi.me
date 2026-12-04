@@ -29,6 +29,11 @@ const (
 	subscriptionURLFmt = "https://a1.rs/webscapi/v1/subscriptions/%s?include=units,bills,addons"
 	downloadBillURL    = "https://a1.rs/webscapi/v1/download-bill/%s"
 
+	// The v2 webscapi is what the portal's bill history uses; its subscription
+	// payload includes the whole bill list, so the backfill reads it from there.
+	subscriptionV2URLFmt = "https://a1.rs/webscapi/v2/subscriptions/%s?include=units,bills,addons"
+	downloadBillV2URL    = "https://a1.rs/webscapi/v2/download-bill/%s"
+
 	// a1DateLayout is the RFC3339 timestamp format A1 uses for bill dates.
 	a1DateLayout = "2006-01-02T15:04:05-07:00"
 
@@ -123,7 +128,10 @@ type (
 	}
 )
 
-var _ provider.Interface = &Service{}
+var (
+	_ provider.Interface  = &Service{}
+	_ provider.Backfiller = &Service{}
+)
 
 func New(config config.Credentials, account string, logger zerolog.Logger, storage storage.Interface, receiptsStore *receipts.Repository) *Service {
 	// A cookie jar carries the session cookie the login sets (and any cookies
@@ -160,7 +168,7 @@ func (s Service) DownloadReceipt() error {
 		Str("customerId", customerID).
 		Msg("Resolved A1 subscription and customer")
 
-	bills, err := s.getReceipts(subscriptionID, cookie)
+	bills, err := s.getReceipts(subscriptionURLFmt, subscriptionID, cookie)
 	if err != nil {
 		s.logger.Err(err).Msg("Error while fetching A1 receipts")
 		return err
@@ -181,34 +189,42 @@ func (s Service) DownloadReceipt() error {
 		Str("period", period).
 		Msg("Fetched A1 bills")
 
-	if err := s.downloadReceipt(latest.ID, subscriptionID, cookie, period); err != nil {
+	if err := s.downloadReceipt(downloadBillURL, latest.ID, subscriptionID, cookie, period); err != nil {
 		s.logger.Err(err).Str("billId", latest.ID).Msg("Error downloading A1 receipt")
 		return err
 	}
 
-	// Record price and paid status. Best-effort: the PDF is already saved, so a
-	// database hiccup must not fail the download.
-	if s.receipts != nil {
-		ctx := context.Background()
-		if err := s.receipts.SetPrice(ctx, fileName, s.account, period, latest.Fields.TotalAmount); err != nil {
-			s.logger.Err(err).Str("period", period).Msg("Failed to record A1 receipt price")
-		}
-		if err := s.receipts.SetStatus(ctx, fileName, s.account, period, billStatus(latest)); err != nil {
-			s.logger.Err(err).Str("period", period).Msg("Failed to record A1 receipt status")
-		}
-	}
+	s.recordBill(latest)
 
 	_ = customerID
 
 	return nil
 }
 
+// recordBill stores a bill's price and paid status. Best-effort: the PDF is
+// already saved, so a database hiccup must not fail the download.
+func (s Service) recordBill(b bill) {
+	if s.receipts == nil {
+		return
+	}
+
+	ctx := context.Background()
+	period := billPeriod(b)
+
+	if err := s.receipts.SetPrice(ctx, fileName, s.account, period, b.Fields.TotalAmount); err != nil {
+		s.logger.Err(err).Str("period", period).Msg("Failed to record A1 receipt price")
+	}
+	if err := s.receipts.SetStatus(ctx, fileName, s.account, period, billStatus(b)); err != nil {
+		s.logger.Err(err).Str("period", period).Msg("Failed to record A1 receipt status")
+	}
+}
+
 // downloadReceipt fetches the bill PDF (base64 inside a JSON:API envelope),
 // decodes it, and persists it under the period folder.
-func (s Service) downloadReceipt(billID, subscriptionID, cookie, period string) error {
+func (s Service) downloadReceipt(urlFmt, billID, subscriptionID, cookie, period string) error {
 	q := url.Values{}
 	q.Set("filter[subscription-id]", subscriptionID)
-	endpoint := fmt.Sprintf(downloadBillURL, billID) + "?" + q.Encode()
+	endpoint := fmt.Sprintf(urlFmt, url.PathEscape(billID)) + "?" + q.Encode()
 
 	req, err := s.newAPIRequest(http.MethodGet, endpoint, cookie)
 	if err != nil {
@@ -338,8 +354,8 @@ func (s Service) newAPIRequest(method, rawURL, cookie string) (*http.Request, er
 }
 
 // getReceipts fetches the subscription's bills, returning them newest first.
-func (s Service) getReceipts(subscriptionID, cookie string) ([]bill, error) {
-	endpoint := fmt.Sprintf(subscriptionURLFmt, subscriptionID)
+func (s Service) getReceipts(urlFmt, subscriptionID, cookie string) ([]bill, error) {
+	endpoint := fmt.Sprintf(urlFmt, url.PathEscape(subscriptionID))
 
 	req, err := s.newAPIRequest(http.MethodGet, endpoint, cookie)
 	if err != nil {
@@ -362,6 +378,12 @@ func (s Service) getReceipts(subscriptionID, cookie string) ([]bill, error) {
 		return nil, fmt.Errorf("a1 subscription failed: %s", resp.Status)
 	}
 
+	return parseBills(body)
+}
+
+// parseBills pulls the bill resources out of a subscription payload's
+// "included" array, newest first by billing-period start date.
+func parseBills(body []byte) ([]bill, error) {
 	var res subscriptionResponse
 	if err := json.Unmarshal(body, &res); err != nil {
 		return nil, err

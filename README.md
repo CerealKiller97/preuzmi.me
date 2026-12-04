@@ -343,6 +343,8 @@ The display is **auto-detected** so the code always reaches your screen: an inli
 - **Change the time** by mounting your own crontab over `/etc/crontabs/root`.
 - **Run it now**, anytime: `docker exec preuzmi /app/preuzmi checks`.
 
+**On every start, the container first downloads your whole receipt history** — it runs [`download-previous-receipts`](#download-previous-receipts) in the background while the dashboard comes up, so a fresh or restored data folder fills with past bills right away instead of month by month. Receipts already on record are not downloaded again, so restarts are cheap, and a failing provider is logged without stopping the container. Set `PREUZMI_DOWNLOAD_PREVIOUS_ON_START=false` to skip it.
+
 Running from source instead? Schedule it from the host's crontab — `check_until` still gates the window from inside the app:
 
 ```cron

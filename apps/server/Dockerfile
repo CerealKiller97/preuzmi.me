@@ -55,6 +55,10 @@ COPY --from=build /preuzmi /app/preuzmi
 COPY templates ./templates
 COPY assets ./assets
 
+# On start the entrypoint also runs `download-previous-receipts` once in the
+# background (opt out with PREUZMI_DOWNLOAD_PREVIOUS_ON_START=false), so a fresh
+# data folder gets the whole receipt history, not just the latest bill.
+#
 # Built-in daily receipt check. crond fires it every day; check_until (default
 # 20) decides whether a given day downloads, so the schedule needs no
 # day-of-month range and check_until stays the single source of truth.

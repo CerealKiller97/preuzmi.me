@@ -341,6 +341,8 @@ Prikaz se **automatski bira** tako da QR uvek stigne do tvog ekrana: slika unuta
 - **Promeni vreme** montiranjem svog crontab-a preko `/etc/crontabs/root`.
 - **Pokreni odmah**, kad god želiš: `docker exec preuzmi /app/preuzmi checks`.
 
+**Pri svakom pokretanju kontejner prvo preuzima celu istoriju računa** — u pozadini pokreće [`download-previous-receipts`](#download-previous-receipts) dok se dashboard podiže, pa se nov ili obnovljen folder sa podacima odmah popuni prethodnim računima, umesto mesec po mesec. Računi koji su već zabeleženi se ne preuzimaju ponovo, pa restart ne košta mnogo, a provajder koji ne uspe se samo zabeleži u log bez zaustavljanja kontejnera. Postavi `PREUZMI_DOWNLOAD_PREVIOUS_ON_START=false` da preskočiš.
+
 Pokrećeš iz koda? Zakaži iz host crontab-a — `check_until` i dalje ograničava period iznutra:
 
 ```cron

@@ -13,6 +13,23 @@ fi
 # logs`.
 crond -b -l 8 -L /dev/stderr -c /etc/crontabs
 
+# On every start, fetch each provider's whole receipt history first. The daily
+# `checks` only ever fetches the latest bill, so without this a fresh (or
+# restored) data folder would only fill up month by month. It is safe to repeat:
+# periods already on record are not downloaded again. It runs in the background
+# so the dashboard is up immediately, and a failing provider is logged without
+# stopping the container. Set PREUZMI_DOWNLOAD_PREVIOUS_ON_START=false to skip.
+case "${PREUZMI_DOWNLOAD_PREVIOUS_ON_START:-true}" in
+false | 0 | no | off) ;;
+*)
+	(
+		cd /app
+		/app/preuzmi download-previous-receipts ||
+			echo "download-previous-receipts finished with errors (see above); the daily check still runs" >&2
+	) &
+	;;
+esac
+
 # Web server in the foreground so the container's lifecycle follows it: if it
 # exits, the container exits and the orchestrator can restart the lot.
 exec /app/preuzmi serve

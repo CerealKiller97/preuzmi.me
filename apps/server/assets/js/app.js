@@ -16,6 +16,12 @@ document.addEventListener('alpine:init', () => {
     // URLs of receipts with an in-flight paid toggle, so their button can show
     // progress and cannot be double-submitted.
     saving: [],
+    // Bulk "mark as paid": selection mode, URLs of selected receipts, whether
+    // the batch request is running, and the last batch error (if any).
+    selectMode: false,
+    selected: [],
+    bulkSaving: false,
+    bulkError: '',
     // Pending pulse-reset timers, keyed by receipt URL.
     pulseTimers: {},
     // Receipt currently shown in the payment QR modal (null when closed).
@@ -147,16 +153,16 @@ document.addEventListener('alpine:init', () => {
         return '';
       }
       if (days < 0) {
-        return 'Dospeo';
+        return t('Dospeo');
       }
       if (days === 0) {
-        return 'Danas';
+        return t('Danas');
       }
       if (days === 1) {
-        return 'Sutra';
+        return t('Sutra');
       }
       if (days <= 3) {
-        return `Za ${days} dana`;
+        return t(`Za ${days} dana`);
       }
 
       return '';
@@ -172,10 +178,10 @@ document.addEventListener('alpine:init', () => {
         return '';
       }
       if (this.isOverdue(item)) {
-        return `Dospeo ${due}`;
+        return t(`Dospeo ${due}`);
       }
 
-      return `Dospeće ${due}`;
+      return t(`Dospeće ${due}`);
     },
 
     /**
@@ -530,12 +536,25 @@ document.addEventListener('alpine:init', () => {
      * @param {object} item
      */
     async togglePaid(item) {
+      return this.setPaid(item, !item.paid);
+    },
+
+    /**
+     * Persists a receipt's paid flag.
+     *
+     * The card updates optimistically and rolls back if the request fails.
+     *
+     * @param {object} item
+     * @param {boolean} next
+     *
+     * @returns {Promise<boolean>} whether the server accepted the new state
+     */
+    async setPaid(item, next) {
       if (this.saving.includes(item.url)) {
-        return;
+        return false;
       }
 
       const previous = { paid: item.paid, paid_at: item.paid_at };
-      const next = !item.paid;
 
       this.saving.push(item.url);
       item.paid = next;
@@ -556,12 +575,170 @@ document.addEventListener('alpine:init', () => {
         item.paid_at = Number(json.paid_at || 0);
 
         this.pulse(item);
+
+        return true;
       } catch (e) {
         console.error(e);
         item.paid = previous.paid;
         item.paid_at = previous.paid_at;
+
+        return false;
       } finally {
         this.saving = this.saving.filter(u => u !== item.url);
+      }
+    },
+
+    /**
+     * Whether a receipt can be picked in selection mode. Paid receipts (by the
+     * user or the provider) have nothing left to mark.
+     *
+     * @param {object} item
+     *
+     * @returns {boolean}
+     */
+    isSelectable(item) {
+      return !this.isPaid(item);
+    },
+
+    /**
+     * @param {object} item
+     *
+     * @returns {boolean}
+     */
+    isSelected(item) {
+      return this.selected.includes(item.url);
+    },
+
+    toggleSelectMode() {
+      this.selectMode = !this.selectMode;
+      this.selected = [];
+      this.bulkError = '';
+    },
+
+    exitSelectMode() {
+      this.selectMode = false;
+      this.selected = [];
+      this.bulkError = '';
+    },
+
+    /**
+     * @param {object} item
+     */
+    toggleSelected(item) {
+      if (!this.isSelectable(item) || this.bulkSaving) {
+        return;
+      }
+
+      this.bulkError = '';
+      if (this.isSelected(item)) {
+        this.selected = this.selected.filter(u => u !== item.url);
+      } else {
+        this.selected.push(item.url);
+      }
+    },
+
+    /**
+     * Card click in selection mode toggles the card, except when the click
+     * landed on one of its own links or buttons (view receipt, QR).
+     *
+     * @param {MouseEvent} event
+     * @param {object} item
+     */
+    onCardClick(event, item) {
+      if (!this.selectMode || event.target.closest('a, button, input')) {
+        return;
+      }
+
+      this.toggleSelected(item);
+    },
+
+    /**
+     * Unpaid receipts in the current (filtered) view.
+     *
+     * @returns {object[]}
+     */
+    get selectableReceipts() {
+      return this.filteredReceipts.filter(r => this.isSelectable(r));
+    },
+
+    /**
+     * Selected receipts that are still visible and unpaid. Anything hidden by a
+     * filter change is left out, so the action only touches what the user sees.
+     *
+     * @returns {object[]}
+     */
+    get selectedReceipts() {
+      return this.selectableReceipts.filter(r => this.isSelected(r));
+    },
+
+    /**
+     * @returns {boolean}
+     */
+    get allSelectableSelected() {
+      const items = this.selectableReceipts;
+
+      return items.length > 0 && items.every(r => this.isSelected(r));
+    },
+
+    /**
+     * Selects every visible unpaid receipt, or clears the selection when they
+     * are all selected already.
+     */
+    toggleSelectAll() {
+      this.bulkError = '';
+      this.selected = this.allSelectableSelected
+        ? []
+        : this.selectableReceipts.map(r => r.url);
+    },
+
+    /**
+     * Total of the selected receipts, formatted, when they share one currency;
+     * '' otherwise (summing mixed currencies would be meaningless).
+     *
+     * @returns {string}
+     */
+    get selectedTotal() {
+      const items = this.selectedReceipts;
+      if (items.length === 0) {
+        return '';
+      }
+
+      const currencies = new Set(items.map(r => r.currency || 'RSD'));
+      if (currencies.size !== 1) {
+        return '';
+      }
+
+      const sum = items.reduce((acc, r) => acc + (Number(r.amount) || 0), 0);
+
+      return sum > 0 ? this.formatMoney(sum, [...currencies][0]) : '';
+    },
+
+    /**
+     * Marks every selected receipt as paid. Requests run in parallel; receipts
+     * whose request failed stay selected so the user can retry them.
+     */
+    async markSelectedPaid() {
+      const items = this.selectedReceipts;
+      if (items.length === 0 || this.bulkSaving) {
+        return;
+      }
+
+      this.bulkSaving = true;
+      this.bulkError = '';
+
+      try {
+        const results = await Promise.all(items.map(item => this.setPaid(item, true)));
+        const failed = items.filter((_, i) => !results[i]);
+
+        if (failed.length === 0) {
+          this.exitSelectMode();
+          return;
+        }
+
+        this.selected = failed.map(r => r.url);
+        this.bulkError = t(`Nije uspelo označavanje ${failed.length} račun(a). Pokušajte ponovo.`);
+      } finally {
+        this.bulkSaving = false;
       }
     },
 

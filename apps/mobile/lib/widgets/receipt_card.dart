@@ -15,11 +15,22 @@ class ReceiptCard extends StatelessWidget {
     required this.receipt,
     required this.onOpenQr,
     required this.onOpenPdf,
+    this.selectionMode = false,
+    this.selected = false,
+    this.onToggleSelected,
   });
 
   final Receipt receipt;
   final VoidCallback onOpenQr;
   final VoidCallback onOpenPdf;
+
+  /// Bulk "mark as paid" mode: unpaid cards show a checkbox and toggle on tap;
+  /// paid cards are dimmed since there is nothing left to mark.
+  final bool selectionMode;
+  final bool selected;
+
+  /// Toggles this card's selection; `null` disables it (e.g. while saving).
+  final VoidCallback? onToggleSelected;
 
   @override
   Widget build(BuildContext context) {
@@ -35,21 +46,60 @@ class ReceiptCard extends StatelessWidget {
     final showPaidLine =
         paid && (receipt.paidAt > 0 || receipt.confirmedAt > 0);
 
-    return AppCard(
+    final selectable = selectionMode && !paid;
+
+    final card = AppCard(
+      highlighted: selectable && selected,
+      onTap: selectable ? onToggleSelected : null,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           // Header: provider badge + due/paid badges.
           Row(
             children: [
-              AppBadge(fmt.receiptLabel(receipt)),
-              const Spacer(),
+              if (selectable) ...[
+                SizedBox(
+                  width: 20,
+                  height: 20,
+                  child: Checkbox(
+                    value: selected,
+                    onChanged: onToggleSelected == null
+                        ? null
+                        : (_) => onToggleSelected!(),
+                    activeColor: c.primary,
+                    checkColor: c.primaryForeground,
+                    side: BorderSide(color: c.mutedForeground, width: 1.5),
+                    materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    visualDensity: VisualDensity.compact,
+                    semanticLabel: 'Izaberi račun'.t,
+                  ),
+                ),
+                const SizedBox(width: 8),
+              ],
+              // One line, always (mirrors the web card): the status badges keep
+              // their size and the provider/account label ellipsizes first.
+              Expanded(
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: AppBadge(fmt.receiptLabel(receipt), truncate: true),
+                ),
+              ),
+              const SizedBox(width: 8),
+              // Overdue / due-soon: icon-only like "Verifikovano" so the header
+              // fits; long-press shows the label, and the due date line below
+              // spells out the date.
               if (showDueBadge) ...[
-                AppBadge(
-                  due,
-                  variant: overdue
-                      ? BadgeVariant.destructive
-                      : BadgeVariant.warning,
+                Tooltip(
+                  message: due,
+                  child: AppBadge(
+                    '',
+                    variant: overdue
+                        ? BadgeVariant.destructive
+                        : BadgeVariant.warning,
+                    icon: overdue
+                        ? Icons.error_outline_rounded
+                        : Icons.hourglass_bottom_rounded,
+                  ),
                 ),
                 const SizedBox(width: 6),
               ],
@@ -204,5 +254,8 @@ class ReceiptCard extends StatelessWidget {
         ],
       ),
     );
+
+    if (selectionMode && paid) return Opacity(opacity: 0.5, child: card);
+    return card;
   }
 }

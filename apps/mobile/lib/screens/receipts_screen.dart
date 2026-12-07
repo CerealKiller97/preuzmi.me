@@ -9,6 +9,7 @@ import '../api/models.dart';
 import '../state/app_state.dart';
 import '../theme/app_colors.dart';
 import '../util/i18n.dart';
+import '../util/bulk.dart' as bulk;
 import '../util/format.dart' as fmt;
 import '../widgets/app_toast.dart';
 import '../widgets/qr_dialog.dart';
@@ -31,6 +32,12 @@ class _ReceiptsScreenState extends ConsumerState<ReceiptsScreen> {
   final Set<String> _selectedProviders = {};
   String _paidFilter = 'all'; // all | paid | unpaid
   bool _refreshing = false;
+  // Bulk "Označi kao plaćeno": selection mode, selected receipt URLs, whether
+  // the batch is running, and the last batch error ('' when none).
+  bool _selectMode = false;
+  final Set<String> _selected = {};
+  bool _bulkSaving = false;
+  String _bulkError = '';
   Timer? _pollTimer;
   Timer? _ticker;
 
@@ -65,6 +72,83 @@ class _ReceiptsScreenState extends ConsumerState<ReceiptsScreen> {
       _query = '';
       _searchController.clear();
     });
+  }
+
+  void _toggleSelectMode() {
+    setState(() {
+      _selectMode = !_selectMode;
+      _selected.clear();
+      _bulkError = '';
+    });
+  }
+
+  void _exitSelectMode() {
+    setState(() {
+      _selectMode = false;
+      _selected.clear();
+      _bulkError = '';
+    });
+  }
+
+  void _toggleSelected(Receipt r) {
+    if (!bulk.isSelectable(r) || _bulkSaving) return;
+    setState(() {
+      _bulkError = '';
+      if (!_selected.remove(r.url)) _selected.add(r.url);
+    });
+  }
+
+  /// Selects every visible unpaid receipt, or clears the selection when they
+  /// are all selected already.
+  void _toggleSelectAll(List<Receipt> visible) {
+    final selectable = visible.where(bulk.isSelectable).toList();
+    final allSelected =
+        selectable.isNotEmpty &&
+        selectable.every((r) => _selected.contains(r.url));
+    setState(() {
+      _bulkError = '';
+      _selected.clear();
+      if (!allSelected) _selected.addAll(selectable.map((r) => r.url));
+    });
+  }
+
+  /// Marks the selected visible receipts as paid. Failed ones stay selected so
+  /// the user can retry; full success leaves selection mode.
+  Future<void> _markSelectedPaid(List<Receipt> visible) async {
+    final items = bulk.selectedReceipts(visible, _selected);
+    if (items.isEmpty || _bulkSaving) return;
+
+    setState(() {
+      _bulkSaving = true;
+      _bulkError = '';
+    });
+
+    final api = ref.read(apiClientProvider);
+    final failed = await bulk.markAllPaid(
+      items,
+      (r) => api.markPaid(r.period, r.provider, true, account: r.account),
+    );
+
+    ref.invalidate(receiptsProvider);
+    ref.invalidate(statsProvider);
+    if (!mounted) return;
+
+    final done = items.length - failed.length;
+    setState(() {
+      _bulkSaving = false;
+      if (failed.isEmpty) {
+        _selectMode = false;
+        _selected.clear();
+      } else {
+        _selected
+          ..clear()
+          ..addAll(failed.map((r) => r.url));
+        _bulkError =
+            'Nije uspelo označavanje ${failed.length} račun(a). Pokušajte ponovo.'
+                .t;
+      }
+    });
+    if (done > 0) _snack('Označeno kao plaćeno: $done.'.t);
   }
 
   List<String> _periodsOf(List<Receipt> receipts) {
@@ -263,97 +347,222 @@ class _ReceiptsScreenState extends ConsumerState<ReceiptsScreen> {
     I18n.cyrillic = ref.watch(appConfigProvider.select((x) => x.cyrillic));
     final receiptsAsync = ref.watch(receiptsProvider);
     final providersAsync = ref.watch(providersProvider);
+    final visible = _filter(receiptsAsync.asData?.value ?? const <Receipt>[]);
 
-    return Scaffold(
-      appBar: AppBar(
-        titleSpacing: 16,
-        title: Text('Računi'.t),
-        actions: [
-          _lastFetchedLabel(c),
-          const SizedBox(width: 4),
-          Padding(
-            padding: const EdgeInsets.only(right: 8),
-            child: IconButton(
-              tooltip: 'Osveži'.t,
-              onPressed: _refreshing ? null : _runRefresh,
-              icon: _refreshing
-                  ? SizedBox(
-                      width: 20,
-                      height: 20,
-                      child: CircularProgressIndicator(
-                        strokeWidth: 2,
-                        color: c.foreground,
-                      ),
-                    )
-                  : const Icon(Icons.refresh_rounded),
+    return PopScope(
+      // Android back leaves selection mode before leaving the screen.
+      canPop: !_selectMode,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && _selectMode && !_bulkSaving) _exitSelectMode();
+      },
+      child: Scaffold(
+        bottomNavigationBar: _selectMode ? _bulkBar(c, visible) : null,
+        appBar: AppBar(
+          titleSpacing: 16,
+          title: Text('Računi'.t),
+          actions: [
+            _lastFetchedLabel(c),
+            const SizedBox(width: 4),
+            Padding(
+              padding: const EdgeInsets.only(right: 8),
+              child: IconButton(
+                tooltip: 'Osveži'.t,
+                onPressed: _refreshing ? null : _runRefresh,
+                icon: _refreshing
+                    ? SizedBox(
+                        width: 20,
+                        height: 20,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: c.foreground,
+                        ),
+                      )
+                    : const Icon(Icons.refresh_rounded),
+              ),
             ),
-          ),
-        ],
-      ),
-      body: RefreshIndicator(
-        onRefresh: () async => ref.invalidate(receiptsProvider),
-        child: receiptsAsync.when(
-          loading: () => _loadingList(),
-          error: (e, _) => _errorState(c, e),
-          data: (receipts) {
-            final providers =
-                providersAsync.asData?.value ??
-                (receipts.map((r) => r.provider.toLowerCase()).toSet().toList()
-                  ..sort());
-            final periods = _periodsOf(receipts);
-            final filtered = _filter(receipts);
-            final unpaid = receipts.where((r) => !fmt.isPaid(r)).length;
+          ],
+        ),
+        body: RefreshIndicator(
+          onRefresh: () async => ref.invalidate(receiptsProvider),
+          child: receiptsAsync.when(
+            loading: () => _loadingList(),
+            error: (e, _) => _errorState(c, e),
+            data: (receipts) {
+              final providers =
+                  providersAsync.asData?.value ??
+                  (receipts
+                      .map((r) => r.provider.toLowerCase())
+                      .toSet()
+                      .toList()
+                    ..sort());
+              final periods = _periodsOf(receipts);
+              final filtered = _filter(receipts);
+              final unpaid = receipts.where((r) => !fmt.isPaid(r)).length;
 
-            return ListView(
-              padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
-              children: [
-                Text(
-                  'Svi preuzeti računi, grupisani po nalogu i periodu.',
-                  style: TextStyle(fontSize: 14, color: c.mutedForeground),
-                ),
-                const SizedBox(height: 16),
-                _searchField(c),
-                const SizedBox(height: 12),
-                _periodDropdown(c, periods),
-                const SizedBox(height: 12),
-                _providerPills(providers),
-                const SizedBox(height: 8),
-                _paidPills(),
-                const SizedBox(height: 12),
-                Divider(color: c.border),
-                const SizedBox(height: 8),
-                _summary(c, filtered.length, receipts.length, unpaid),
-                const SizedBox(height: 8),
-                if (filtered.isEmpty)
-                  _emptyState(c)
-                else
-                  for (final group in _grouped(filtered)) ...[
-                    if (group.showHeader) ...[
-                      Padding(
-                        padding: const EdgeInsets.only(top: 8, bottom: 10),
-                        child: Text(
-                          group.title,
-                          style: TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w600,
-                            color: c.mutedForeground,
+              return ListView(
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+                children: [
+                  Text(
+                    'Svi preuzeti računi, grupisani po nalogu i periodu.',
+                    style: TextStyle(fontSize: 14, color: c.mutedForeground),
+                  ),
+                  const SizedBox(height: 16),
+                  _searchField(c),
+                  const SizedBox(height: 12),
+                  _periodDropdown(c, periods),
+                  const SizedBox(height: 12),
+                  _providerPills(providers),
+                  const SizedBox(height: 8),
+                  _paidPills(),
+                  const SizedBox(height: 12),
+                  Divider(color: c.border),
+                  const SizedBox(height: 8),
+                  _summary(c, filtered.length, receipts.length, unpaid),
+                  if (_selectMode || unpaid > 0) ...[
+                    const SizedBox(height: 8),
+                    _selectToggle(unpaid),
+                  ],
+                  const SizedBox(height: 8),
+                  if (filtered.isEmpty)
+                    _emptyState(c)
+                  else
+                    for (final group in _grouped(filtered)) ...[
+                      if (group.showHeader) ...[
+                        Padding(
+                          padding: const EdgeInsets.only(top: 8, bottom: 10),
+                          child: Text(
+                            group.title,
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w600,
+                              color: c.mutedForeground,
+                            ),
                           ),
                         ),
-                      ),
-                    ],
-                    for (final r in group.items)
-                      Padding(
-                        padding: const EdgeInsets.only(bottom: 16),
-                        child: ReceiptCard(
-                          receipt: r,
-                          onOpenQr: () => _openQr(r),
-                          onOpenPdf: () => _openPdf(r),
+                      ],
+                      for (final r in group.items)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 16),
+                          child: ReceiptCard(
+                            receipt: r,
+                            onOpenQr: () => _openQr(r),
+                            onOpenPdf: () => _openPdf(r),
+                            selectionMode: _selectMode,
+                            selected: _selected.contains(r.url),
+                            onToggleSelected: _bulkSaving
+                                ? null
+                                : () => _toggleSelected(r),
+                          ),
                         ),
-                      ),
-                  ],
+                    ],
+                ],
+              );
+            },
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Bottom action bar shown in selection mode — count + total, select all,
+  /// cancel, and the primary "Označi kao plaćeno".
+  Widget _bulkBar(AppColors c, List<Receipt> visible) {
+    final chosen = bulk.selectedReceipts(visible, _selected);
+    final total = bulk.selectedTotal(chosen);
+    final selectable = visible.where(bulk.isSelectable).toList();
+    final allSelected =
+        selectable.isNotEmpty &&
+        selectable.every((r) => _selected.contains(r.url));
+
+    return SafeArea(
+      top: false,
+      child: Container(
+        padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+        decoration: BoxDecoration(
+          color: c.card,
+          border: Border(top: BorderSide(color: c.border)),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Text.rich(
+                    TextSpan(
+                      children: [
+                        TextSpan(
+                          text: '${chosen.length}',
+                          style: TextStyle(
+                            fontWeight: FontWeight.w600,
+                            color: c.foreground,
+                          ),
+                        ),
+                        TextSpan(text: ' izabrano'.t),
+                        if (total.isNotEmpty)
+                          TextSpan(
+                            text: ' · $total',
+                            style: TextStyle(
+                              fontWeight: FontWeight.w600,
+                              color: c.foreground,
+                            ),
+                          ),
+                      ],
+                    ),
+                    style: TextStyle(fontSize: 14, color: c.mutedForeground),
+                  ),
+                ),
+                AppButton(
+                  label: allSelected
+                      ? 'Poništi izbor'.t
+                      : 'Izaberi sve neplaćene'.t,
+                  variant: ButtonVariant.ghost,
+                  onPressed: _bulkSaving || selectable.isEmpty
+                      ? null
+                      : () => _toggleSelectAll(visible),
+                ),
               ],
-            );
-          },
+            ),
+            if (_bulkError.isNotEmpty) ...[
+              const SizedBox(height: 4),
+              Text(
+                _bulkError,
+                style: TextStyle(fontSize: 12, color: c.destructive),
+              ),
+            ] else if (selectable.isEmpty) ...[
+              const SizedBox(height: 4),
+              Text(
+                'Nema neplaćenih računa u prikazu.'.t,
+                style: TextStyle(fontSize: 12, color: c.mutedForeground),
+              ),
+            ],
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                Expanded(
+                  child: AppButton(
+                    label: 'Otkaži'.t,
+                    variant: ButtonVariant.outline,
+                    fullWidth: true,
+                    onPressed: _bulkSaving ? null : _exitSelectMode,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  flex: 2,
+                  child: AppButton(
+                    label: 'Označi kao plaćeno'.t,
+                    fullWidth: true,
+                    loading: _bulkSaving,
+                    onPressed: chosen.isEmpty
+                        ? null
+                        : () => _markSelectedPaid(visible),
+                  ),
+                ),
+              ],
+            ),
+          ],
         ),
       ),
     );
@@ -501,6 +710,26 @@ class _ReceiptsScreenState extends ConsumerState<ReceiptsScreen> {
             onPressed: _resetFilters,
           ),
       ],
+    );
+  }
+
+  /// "Izaberi više" / "Otkaži izbor" — enters or leaves bulk selection mode.
+  Widget _selectToggle(int unpaid) {
+    if (!_selectMode && unpaid == 0) return const SizedBox.shrink();
+    return Align(
+      alignment: Alignment.centerLeft,
+      child: Pill(
+        label: _selectMode ? 'Otkaži izbor'.t : 'Izaberi više'.t,
+        active: _selectMode,
+        leading: Icon(
+          Icons.checklist_rounded,
+          size: 14,
+          color: _selectMode
+              ? appColorsOf(context).primaryForeground
+              : appColorsOf(context).foreground,
+        ),
+        onTap: _bulkSaving ? () {} : _toggleSelectMode,
+      ),
     );
   }
 

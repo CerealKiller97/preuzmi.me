@@ -6,10 +6,11 @@
 
 <body class="h-full">
 <div x-data="receiptsPage" class="flex min-h-screen flex-col"
-     @keydown.escape.window="if (qrOpen) closeQR()">
+     @keydown.escape.window="if (qrOpen) closeQR(); else if (selectMode && !bulkSaving) exitSelectMode()">
   {{template "header" .}}
 
-  <main class="mx-auto w-full max-w-7xl flex-1 px-4 py-8 sm:px-6 lg:px-8">
+  <main class="mx-auto w-full max-w-7xl flex-1 px-4 py-8 sm:px-6 lg:px-8"
+        :class="{ 'pb-32': selectMode }">
     <div class="animate-fade-in-up flex flex-col gap-1">
       <h1 class="text-2xl font-semibold tracking-tight">{{t "Računi"}}</h1>
       <p class="text-sm text-muted-foreground">
@@ -82,10 +83,21 @@
           · <span class="font-medium text-warning" x-text="unpaidCount"></span> {{t "neplaćeno"}}
         </span>
       </span>
-      <button type="button" x-show="hasActiveFilters" @click="resetFilters()"
-              class="btn btn-ghost h-8 px-2 text-xs">
-        {{t "Poništi filtere"}}
-      </button>
+      <div class="flex items-center gap-1">
+        <button type="button" x-show="hasActiveFilters" @click="resetFilters()"
+                class="btn btn-ghost h-8 px-2 text-xs">
+          {{t "Poništi filtere"}}
+        </button>
+        {{/* Bulk "mark as paid": enters selection mode on the card grid. */}}
+        <button type="button" x-show="selectMode || unpaidCount > 0" x-cloak
+                @click="toggleSelectMode()" :disabled="bulkSaving"
+                :class="selectMode ? 'pill-active' : 'pill-inactive'" class="pill">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-3.5 w-3.5">
+            <rect width="18" height="18" x="3" y="3" rx="2" /><path d="m9 12 2 2 4-4" />
+          </svg>
+          <span x-text="selectMode ? '{{t "Otkaži izbor"}}' : '{{t "Izaberi više"}}'"></span>
+        </button>
+      </div>
     </div>
 
     <!-- Loading skeletons -->
@@ -123,23 +135,49 @@
              class="mt-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
       <template x-for="(item, index) in filteredReceipts" :key="item.url">
         <article class="card animate-fade-in-up flex h-full flex-col p-5 transition-shadow hover:shadow-md"
-                 :style="`--stagger: ${index}`">
+                 :class="{
+                   'cursor-pointer': selectMode && isSelectable(item),
+                   'opacity-50': selectMode && !isSelectable(item),
+                   'ring-2 ring-primary': selectMode && isSelected(item),
+                 }"
+                 :style="`--stagger: ${index}`"
+                 @click="onCardClick($event, item)">
+          {{/* One line, always: the status group never shrinks, the account
+               label truncates first, so every card header has the same shape. */}}
           <div class="flex items-center justify-between gap-2">
-            <div class="flex min-w-0 flex-wrap items-center gap-1.5">
-              <span class="badge badge-secondary shrink-0" x-text="providerLabel(item.provider)"></span>
-              {{/* Account label ("Mama") — only for multi-account providers; solo receipts carry no account. */}}
-              <span x-show="item.account" x-cloak
-                    class="badge shrink-0 max-w-[10rem] truncate bg-transparent font-normal text-muted-foreground"
-                    :title="accountName(item)"
-                    x-text="accountName(item)"></span>
+            {{/* Selection checkbox — only in selection mode, only for unpaid receipts. */}}
+            <div class="flex min-w-0 items-center gap-2">
+              <input type="checkbox" x-show="selectMode && isSelectable(item)" x-cloak
+                     class="h-4 w-4 shrink-0 cursor-pointer accent-primary"
+                     :checked="isSelected(item)" :disabled="bulkSaving"
+                     @change="toggleSelected(item)"
+                     :aria-label="'{{t "Izaberi račun"}} ' + providerLabel(item.provider) + ' ' + item.period" />
+              <div class="flex min-w-0 items-center gap-1.5">
+                <span class="badge badge-secondary shrink-0" x-text="providerLabel(item.provider)"></span>
+                {{/* Account label ("Mama") — only for multi-account providers; solo receipts carry no account. */}}
+                <span x-show="item.account" x-cloak
+                      class="badge min-w-0 max-w-[10rem] truncate bg-transparent font-normal text-muted-foreground"
+                      :title="accountName(item)"
+                      x-text="accountName(item)"></span>
+              </div>
             </div>
-            <div class="flex items-center gap-1.5">
-              {{/* Overdue / due-soon only for unpaid receipts with a known deadline. */}}
-              <span x-show="!isPaid(item) && dueLabel(item)"
-                    class="badge shrink-0"
+            <div class="flex shrink-0 items-center gap-1.5">
+              {{/* Overdue / due-soon only for unpaid receipts with a known
+                   deadline. Icon-only like "Verifikovano" so the header fits
+                   narrow cards; the label is in the tooltip / aria-label and the
+                   due date line below spells out the date. */}}
+              <span x-show="!isPaid(item) && dueLabel(item)" x-cloak
+                    class="badge shrink-0 px-1.5"
                     :class="isOverdue(item) ? 'badge-destructive' : 'badge-warning'"
-                    :title="dueTitle(item)"
-                    x-text="dueLabel(item)"></span>
+                    :title="dueLabel(item) + ' · ' + dueTitle(item)"
+                    :aria-label="dueLabel(item)">
+                <svg x-show="isOverdue(item)" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-3.5 w-3.5">
+                  <circle cx="12" cy="12" r="10" /><path d="M12 8v4M12 16h.01" />
+                </svg>
+                <svg x-show="!isOverdue(item)" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="h-3.5 w-3.5">
+                  <path d="M5 22h14M5 2h14M17 22v-4.172a2 2 0 0 0-.586-1.414L12 12l-4.414 4.414A2 2 0 0 0 7 17.828V22M7 2v4.172a2 2 0 0 0 .586 1.414L12 12l4.414-4.414A2 2 0 0 0 17 6.172V2" />
+                </svg>
+              </span>
               {{/* Provider-confirmed payment ("Verifikovano") — a compact
                    icon-only badge so it groups with the paid status in the header
                    without overflowing the narrow grid cards. Tooltip / aria-label
@@ -234,6 +272,49 @@
       </template>
     </section>
   </main>
+
+  {{/* Bulk action bar, pinned to the bottom while selection mode is on. */}}
+  <div x-show="selectMode" x-cloak
+       x-transition:enter="transition ease-out duration-200"
+       x-transition:enter-start="opacity-0 translate-y-4"
+       x-transition:enter-end="opacity-100 translate-y-0"
+       x-transition:leave="transition ease-in duration-150"
+       x-transition:leave-start="opacity-100 translate-y-0"
+       x-transition:leave-end="opacity-0 translate-y-4"
+       class="fixed inset-x-0 bottom-0 z-40 px-4 pb-4 sm:px-6"
+       role="region" aria-label="{{t "Izabrani računi"}}">
+    <div class="card mx-auto flex max-w-3xl flex-col gap-3 p-4 shadow-lg sm:flex-row sm:items-center sm:justify-between">
+      <div class="min-w-0 text-sm">
+        <div>
+          <span class="font-medium text-foreground" x-text="selectedReceipts.length"></span>
+          {{t "izabrano"}}
+          <span x-show="selectedTotal" class="text-muted-foreground">
+            · <span class="font-medium text-foreground" x-text="selectedTotal"></span>
+          </span>
+        </div>
+        <p x-show="bulkError" class="mt-1 text-xs text-destructive" x-text="bulkError"></p>
+        <p x-show="!bulkError && selectableReceipts.length === 0" class="mt-1 text-xs text-muted-foreground">
+          {{t "Nema neplaćenih računa u prikazu."}}
+        </p>
+      </div>
+      <div class="flex flex-wrap items-center gap-2">
+        <button type="button" class="btn btn-ghost h-9 px-3 text-sm"
+                :disabled="bulkSaving || selectableReceipts.length === 0"
+                @click="toggleSelectAll()"
+                x-text="allSelectableSelected ? '{{t "Poništi izbor"}}' : '{{t "Izaberi sve neplaćene"}}'"></button>
+        <button type="button" class="btn btn-outline h-9 px-3 text-sm"
+                :disabled="bulkSaving" @click="exitSelectMode()">
+          {{t "Otkaži"}}
+        </button>
+        <button type="button" class="btn btn-primary h-9 px-4 text-sm"
+                :disabled="bulkSaving || selectedReceipts.length === 0"
+                @click="markSelectedPaid()">
+          <span x-show="!bulkSaving">{{t "Označi kao plaćeno"}}</span>
+          <span x-show="bulkSaving">{{t "Čuvanje..."}}</span>
+        </button>
+      </div>
+    </div>
+  </div>
 
   <template x-teleport="body">
     <div class="modal-backdrop" x-show="qrOpen" x-cloak

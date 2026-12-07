@@ -8,11 +8,20 @@ import '../theme/app_colors.dart';
 
 /// `.card` — rounded-xl border, card surface, subtle shadow.
 class AppCard extends StatelessWidget {
-  const AppCard({super.key, required this.child, this.padding, this.onTap});
+  const AppCard({
+    super.key,
+    required this.child,
+    this.padding,
+    this.onTap,
+    this.highlighted = false,
+  });
 
   final Widget child;
   final EdgeInsetsGeometry? padding;
   final VoidCallback? onTap;
+
+  /// Draws a 2px primary border (`ring-2 ring-primary`), e.g. for a selected card.
+  final bool highlighted;
 
   @override
   Widget build(BuildContext context) {
@@ -21,7 +30,9 @@ class AppCard extends StatelessWidget {
       decoration: BoxDecoration(
         color: c.card,
         borderRadius: BorderRadius.circular(AppColors.radiusXl),
-        border: Border.all(color: c.border),
+        border: highlighted
+            ? Border.all(color: c.primary, width: 2)
+            : Border.all(color: c.border),
         boxShadow: [
           BoxShadow(
             color: Colors.black.withValues(alpha: 0.05),
@@ -54,11 +65,16 @@ class AppBadge extends StatelessWidget {
     super.key,
     this.variant = BadgeVariant.secondary,
     this.icon,
+    this.truncate = false,
   });
 
   final String text;
   final BadgeVariant variant;
   final IconData? icon;
+
+  /// Ellipsize the text when the badge is width-constrained (`truncate`).
+  /// Only for badges with a bounded parent width (e.g. inside `Expanded`).
+  final bool truncate;
 
   @override
   Widget build(BuildContext context) {
@@ -106,19 +122,27 @@ class AppBadge extends StatelessWidget {
             if (!iconOnly) const SizedBox(width: 4),
           ],
           if (text.isNotEmpty)
-            Text(
-              text,
-              style: TextStyle(
-                color: fg,
-                fontSize: 12,
-                fontWeight: FontWeight.w500,
-                height: 1.2,
-              ),
-            ),
+            if (truncate)
+              Flexible(child: _label(fg, ellipsis: true))
+            else
+              _label(fg),
         ],
       ),
     );
   }
+
+  Widget _label(Color fg, {bool ellipsis = false}) => Text(
+    text,
+    maxLines: ellipsis ? 1 : null,
+    softWrap: !ellipsis,
+    overflow: ellipsis ? TextOverflow.ellipsis : null,
+    style: TextStyle(
+      color: fg,
+      fontSize: 12,
+      fontWeight: FontWeight.w500,
+      height: 1.2,
+    ),
+  );
 }
 
 /// `.pill` filter chip (rounded-full).

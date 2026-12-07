@@ -10,6 +10,16 @@ Release, so keep the entries user-facing.
 
 ## [Unreleased]
 
+## [1.9.0] - 07.12.2026
+
+### ✨ Added
+
+- ☑️ **Mark several receipts as paid at once.** Paid a few bills in one go? Tap **Izaberi više** on the dashboard, pick the receipts (tap a card or its checkbox, or **Izaberi sve neplaćene** to grab every unpaid one in view), and hit **Označi kao plaćeno**. A bar at the bottom shows how many are selected and their total. Only unpaid receipts you can see with the current filters are selectable, so nothing hidden gets marked by accident. If some don't save, they stay selected so you can retry. Works the same on the web dashboard and in the mobile app (Esc on web or the back button on Android leaves selection mode).
+
+### 🎨 Changed
+
+- 🧾 **Receipt card headers no longer overlap on narrow cards.** The overdue / due-soon badge is now a compact icon, like **Verifikovano**: a red alert when overdue, an amber hourglass when due soon (hover on web or long-press on mobile shows "Dospeo", "Za 2 dana" …). The due date is still spelled out below the amount. The header always stays on one line, and a long provider or account name is shortened with "…" instead of running over the status badges. On web, the due labels are now also shown in Cyrillic when `lang` is `cyrillic`.
+
 ## [1.8.0] - 04.12.2026
 
 ### ✨ Added
